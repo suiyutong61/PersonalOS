@@ -15,6 +15,7 @@
 #include "infrastructure/knowledge/LearningManifestSeed.h"
 #include "infrastructure/persistence/SqlAssessmentRepository.h"
 #include "infrastructure/persistence/SqlGoalRepository.h"
+#include "infrastructure/persistence/SqlUnitOfWork.h"
 
 using namespace PersonOS;
 
@@ -122,6 +123,8 @@ private slots:
             QFAIL(qPrintable(QString::fromStdString(attempt.error().message + ": "
                                                     + attempt.error().detail)));
         const auto attemptUid = attempt.value().uid;
+        QVERIFY(attempt.value().submittedAt.has_value());
+        QVERIFY(repo.findAttempt(attemptUid)->submittedAt.has_value());
 
         // 幂等：重复键拒绝
         const auto dup = useCases.submitAttempt(assessmentUid, submit);
@@ -154,6 +157,8 @@ private slots:
         const auto rescore =
             useCases.scoreAttempt(assessmentUid, currentAssessment->revision + 1, score);
         QVERIFY(!rescore);
+        QVERIFY(rescore.error().code == Application::ErrorCode::Conflict);
+        QCOMPARE(repo.resultsOfAttempt(attemptUid).size(), 2);
 
         // 用户确认结果
         const auto confirmed = useCases.confirmResult(results.value()[1].uid);
@@ -161,16 +166,146 @@ private slots:
             QFAIL(qPrintable(QString::fromStdString(confirmed.error().message + ": "
                                                     + confirmed.error().detail)));
         const auto after = repo.resultsOfAttempt(attemptUid);
+        int confirmedCount = 0;
         bool foundConfirmed = false;
-        for (const auto &result : after)
-            if (result.uid == results.value()[1].uid && result.confirmedByUser)
-                foundConfirmed = true;
+        for (const auto &result : after) {
+            QVERIFY(result.itemId.has_value());
+            confirmedCount += result.confirmedByUser ? 1 : 0;
+            if (result.uid == results.value()[1].uid) {
+                foundConfirmed = result.confirmedByUser;
+                QVERIFY(*result.itemId == items[1].uid);
+            } else {
+                QVERIFY(!result.confirmedByUser);
+            }
+        }
         QVERIFY(foundConfirmed);
+        QCOMPARE(confirmedCount, 1);
 
         // assessment 状态推进到 scored
         const auto finalAssessment = repo.findByUid(assessmentUid);
         QVERIFY(finalAssessment
                 && finalAssessment->status == Domain::AssessmentStatus::Scored);
+    }
+
+    void rejectsUnsubmittedIncompleteDuplicateAndForeignScores()
+    {
+        Infrastructure::SqlAssessmentRepository repo(
+            DatabaseManager::instance().database(), m_clock);
+        Application::AssessmentUseCases useCases(repo, m_uids, m_clock);
+        Application::AssessmentUseCases::CreateInput create;
+        create.userId = *Domain::Uid::parse(kUserUid);
+        create.goalId = *Domain::Uid::parse(m_goalUid.toStdString());
+        create.assessmentType = "recall";
+        create.generatedBy = "user";
+        Domain::AssessmentItem first;
+        first.itemType = "recall";
+        first.prompt = "第一题";
+        Domain::AssessmentItem second;
+        second.itemType = "recall";
+        second.prompt = "第二题";
+        create.items = {first, second};
+        const auto created = useCases.createAssessment(create);
+        QVERIFY(created);
+        const auto assessmentUid = created.value().assessment.uid;
+        QVERIFY(useCases.readyAssessment(assessmentUid, 1));
+        Application::AssessmentUseCases::SubmitInput submit;
+        submit.answerJson = "{\"answers\":{\"0\":\"答一\",\"1\":\"答二\"}}";
+        submit.idempotencyKey = "attempt:guard:submitted";
+        const auto attempt = useCases.submitAttempt(assessmentUid, submit);
+        QVERIFY(attempt);
+        const auto items = repo.itemsOf(assessmentUid);
+        const auto current = repo.findByUid(assessmentUid);
+
+        Application::AssessmentUseCases::ScoreInput incomplete;
+        incomplete.attemptId = attempt.value().uid;
+        incomplete.scorer = "user";
+        incomplete.itemScores = {{items[0].uid, Domain::Mastery::Fluent, std::nullopt, ""}};
+        QVERIFY(!useCases.scoreAttempt(assessmentUid, current->revision, incomplete));
+        QVERIFY(repo.resultsOfAttempt(attempt.value().uid).empty());
+
+        auto duplicate = incomplete;
+        duplicate.itemScores.push_back(duplicate.itemScores.front());
+        QVERIFY(!useCases.scoreAttempt(assessmentUid, current->revision, duplicate));
+        QVERIFY(repo.resultsOfAttempt(attempt.value().uid).empty());
+
+        auto foreign = incomplete;
+        foreign.itemScores.push_back(
+            {m_uids.next(), Domain::Mastery::Prompted, std::nullopt, ""});
+        QVERIFY(!useCases.scoreAttempt(assessmentUid, current->revision, foreign));
+        QVERIFY(repo.resultsOfAttempt(attempt.value().uid).empty());
+
+        // 模拟历史/异常数据中的未提交作答：即使题号覆盖完整，也不能评分。
+        Domain::AssessmentAttempt draftAttempt;
+        draftAttempt.uid = m_uids.next();
+        draftAttempt.assessmentId = assessmentUid;
+        draftAttempt.startedAt = m_clock.utcIso();
+        draftAttempt.answerJson = "{}";
+        draftAttempt.idempotencyKey = "attempt:guard:unsubmitted";
+        QVERIFY(repo.insertAttempt(draftAttempt).ok);
+        auto unsubmittedScore = incomplete;
+        unsubmittedScore.attemptId = draftAttempt.uid;
+        unsubmittedScore.itemScores.push_back(
+            {items[1].uid, Domain::Mastery::NotRecalled, std::nullopt, ""});
+        const auto rejected = useCases.scoreAttempt(
+            assessmentUid, current->revision, unsubmittedScore);
+        QVERIFY(!rejected);
+        QVERIFY(rejected.error().code == Application::ErrorCode::Conflict);
+        QVERIFY(repo.resultsOfAttempt(draftAttempt.uid).empty());
+    }
+
+    void scoringIsAtomicOnRevisionConflict()
+    {
+        Infrastructure::SqlAssessmentRepository repo(
+            DatabaseManager::instance().database(), m_clock);
+        Infrastructure::SqlUnitOfWork unitOfWork(DatabaseManager::instance().database());
+        Application::AssessmentUseCases useCases(repo, m_uids, m_clock, &unitOfWork);
+        Application::AssessmentUseCases::CreateInput create;
+        create.userId = *Domain::Uid::parse(kUserUid);
+        create.goalId = *Domain::Uid::parse(m_goalUid.toStdString());
+        create.assessmentType = "recall";
+        create.generatedBy = "user";
+        create.readyImmediately = true;
+        Domain::AssessmentItem first;
+        first.itemType = "recall";
+        first.prompt = "原子性第一题";
+        Domain::AssessmentItem second;
+        second.itemType = "recall";
+        second.prompt = "原子性第二题";
+        create.items = {first, second};
+        const auto created = useCases.createAssessment(create);
+        QVERIFY(created);
+        const auto assessmentUid = created.value().assessment.uid;
+        QCOMPARE(QString::fromStdString(
+                     Domain::toString(created.value().assessment.status)),
+                 QStringLiteral("ready"));
+        Application::AssessmentUseCases::SubmitInput submit;
+        submit.answerJson = "{\"answers\":{\"0\":\"答一\",\"1\":\"答二\"}}";
+        submit.idempotencyKey = "attempt:atomic:1";
+        const auto attempt = useCases.submitAttempt(assessmentUid, submit);
+        QVERIFY(attempt);
+        const auto current = repo.findByUid(assessmentUid);
+        const auto items = repo.itemsOf(assessmentUid);
+        Application::AssessmentUseCases::ScoreInput score;
+        score.attemptId = attempt.value().uid;
+        score.scorer = "user";
+        score.itemScores = {
+            {items[0].uid, Domain::Mastery::Fluent, std::nullopt, ""},
+            {items[1].uid, Domain::Mastery::Prompted, std::nullopt, ""}};
+
+        const auto stale = useCases.scoreAttempt(assessmentUid, current->revision + 5, score);
+        QVERIFY(!stale);
+        QVERIFY(stale.error().code == Application::ErrorCode::Conflict);
+        QVERIFY(repo.resultsOfAttempt(attempt.value().uid).empty());
+        QCOMPARE(QString::fromStdString(
+                     Domain::toString(repo.findByUid(assessmentUid)->status)),
+                 QStringLiteral("in_progress"));
+
+        const auto scored = useCases.scoreAttempt(assessmentUid, current->revision, score);
+        QVERIFY(scored);
+        QCOMPARE(repo.resultsOfAttempt(attempt.value().uid).size(), 2);
+        QCOMPARE(QString::fromStdString(
+                     Domain::toString(repo.findByUid(assessmentUid)->status)),
+                 QStringLiteral("scored"));
     }
 
 private:

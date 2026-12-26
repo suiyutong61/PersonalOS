@@ -157,6 +157,18 @@ private slots:
         const auto orphanResult = useCases.createGoal(badParent);
         QVERIFY(!orphanResult);
         QVERIFY(orphanResult.error().code == Application::ErrorCode::Validation);
+
+        // 父目标属于另一个用户：即使存在也不得挂接
+        const auto otherUser = Domain::Uid::parse("00000000-0000-0000-0000-0000000000bb");
+        QVERIFY(otherUser);
+        Application::GoalUseCases::CreateInput foreignParent;
+        foreignParent.userId = *otherUser;
+        foreignParent.domainManifestId = *manifestUid;
+        foreignParent.title = QStringLiteral("跨用户子目标").toStdString();
+        foreignParent.parentGoalId = *rootUid;
+        const auto foreignResult = useCases.createGoal(foreignParent);
+        QVERIFY(!foreignResult);
+        QVERIFY(foreignResult.error().code == Application::ErrorCode::Permission);
     }
 
     void goalRevisionConflict()

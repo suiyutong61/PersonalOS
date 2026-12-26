@@ -224,7 +224,10 @@ private slots:
 
         // 合法 MEL 候选（周期 3 天在领域范围 1..14 内）
         const std::string validProposal =
-            std::string("{\"title\":\"t\",\"tasks\":[{\"title\":\"task1\"}],")
+            std::string("{\"title\":\"t\",\"tasks\":[{\"title\":\"task1\","
+                        "\"required\":true,\"planned_effort_min\":60,"
+                        "\"completion_criteria\":[{\"criterion_id\":\"c1\","
+                        "\"description\":\"能完成\",\"weight\":1}]}],")
             + "\"rationale\":\"r\",\"capacity_min\":300,\"reserve_min\":30,"
             + "\"period_days\":3,\"goal_uid\":\"" + goodGoalUid
             + "\",\"source_mode\":\"ungrounded\"}";

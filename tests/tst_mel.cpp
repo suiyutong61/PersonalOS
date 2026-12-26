@@ -173,6 +173,22 @@ private:
         const auto tasks = repo.tasksOf(melUid);
         const auto task1 = tasks[0].uid;
         const auto task2 = tasks[1].uid;
+        const auto task3 = tasks[2].uid;
+
+        // 旧数据兼容：state=completed 但 progress=0 时，读取层必须归一为 100%，
+        // 否则界面会同时出现“已完成”和 0%，MEL 总进度被拖成 0。
+        QSqlQuery corrupt(DatabaseManager::instance().database());
+        corrupt.prepare(QStringLiteral(
+            "UPDATE mel_tasks_v4 SET state='completed', progress=0 WHERE uid=?"));
+        corrupt.addBindValue(QString::fromStdString(task3.value()));
+        QVERIFY(corrupt.exec());
+        const auto normalized = repo.tasksOf(melUid);
+        QCOMPARE(normalized[2].progress, 1.0);
+        QSqlQuery restore(DatabaseManager::instance().database());
+        restore.prepare(QStringLiteral(
+            "UPDATE mel_tasks_v4 SET state='pending', progress=0 WHERE uid=?"));
+        restore.addBindValue(QString::fromStdString(task3.value()));
+        QVERIFY(restore.exec());
         Application::MelUseCases::ProgressInput p1;
         p1.taskUid = task1;
         p1.progress = 1.0;
@@ -223,9 +239,21 @@ private:
                                                     + settledAgain.error().detail)));
         QVERIFY(settledAgain.value().mel.state == Domain::MelState::AwaitingAssessment);
 
+        // 模拟 settle 第一段已提交、第二段中断：重试必须补完而非假装成功。
+        QSqlQuery half(DatabaseManager::instance().database());
+        half.prepare(QStringLiteral(
+            "UPDATE mels_v4 SET state='settling', revision=revision+1 WHERE uid=?"));
+        half.addBindValue(QString::fromStdString(melUid.value()));
+        QVERIFY(half.exec() && half.numRowsAffected() == 1);
+        const auto recovered = useCases.settleMel(melUid, settled.value().mel.revision);
+        if (!recovered)
+            QFAIL(qPrintable(QString::fromStdString(recovered.error().message + ": "
+                                                    + recovered.error().detail)));
+        QVERIFY(recovered.value().mel.state == Domain::MelState::AwaitingAssessment);
+
         // 验收提交 → 复盘 → 关闭
         const auto reviewing = useCases.proceedToReviewing(
-            melUid, settled.value().mel.revision,
+            melUid, recovered.value().mel.revision,
             QStringLiteral("验收已提交").toStdString());
         if (!reviewing)
             QFAIL(qPrintable(QString::fromStdString(reviewing.error().message + ": "

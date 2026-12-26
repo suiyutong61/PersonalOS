@@ -6,9 +6,13 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QTextStream>
 
+#include "application/usecases/assessment/AssessmentUseCases.h"
 #include "application/usecases/goal/GoalUseCases.h"
 #include "application/usecases/knowledge/KnowledgeUseCases.h"
 #include "application/usecases/mel/MelUseCases.h"
@@ -24,6 +28,7 @@
 #include "infrastructure/knowledge/LearningManifestSeed.h"
 #include "infrastructure/knowledge/SqlKnowledgeFtsIndex.h"
 #include "infrastructure/knowledge/SqlKnowledgeRetrieval.h"
+#include "infrastructure/persistence/SqlAssessmentRepository.h"
 #include "infrastructure/persistence/SqlCalibrationRepository.h"
 #include "infrastructure/persistence/SqlDomainManifestRepository.h"
 #include "infrastructure/persistence/SqlGoalRepository.h"
@@ -63,6 +68,48 @@ std::string stageDetailJson(const std::string &stageUid, const std::string &mate
            + "\"criteria\":[{\"description\":\"不看资料完成 10 个常用操作\"}],"
            + "\"suggested_materials\":" + materialsJson + ","
            + "\"rationale\":\"先命令后网络\",\"source_mode\":\"partially_grounded\"}";
+}
+
+QStringList parseCsvLine(const QString &line)
+{
+    QStringList fields;
+    QString current;
+    bool quoted = false;
+    for (qsizetype i = 0; i < line.size(); ++i) {
+        const QChar c = line.at(i);
+        if (c == u'"') {
+            if (quoted && i + 1 < line.size() && line.at(i + 1) == u'"') {
+                current.append(u'"');
+                ++i;
+            } else {
+                quoted = !quoted;
+            }
+        } else if (c == u',' && !quoted) {
+            fields.append(current);
+            current.clear();
+        } else if (c != u'\r') {
+            current.append(c);
+        }
+    }
+    fields.append(current);
+    return fields;
+}
+
+// OULAD 官方 CSV 无引号内换行；这里只做最小、可审计的解析。
+QList<QStringList> readOuladCsv(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return {};
+    QTextStream stream(&file);
+    stream.setEncoding(QStringConverter::Utf8);
+    QList<QStringList> rows;
+    while (!stream.atEnd()) {
+        const QString line = stream.readLine();
+        if (!line.trimmed().isEmpty())
+            rows.append(parseCsvLine(line));
+    }
+    return rows;
 }
 
 } // namespace
@@ -231,7 +278,10 @@ private slots:
         provider.canned.ok = true;
         provider.canned.structuredJson = QStringLiteral(
             "{\"title\":\"本轮复习\",\"tasks\":[{\"title\":\"间隔复习操作系统任务\","
-            "\"planned_effort_min\":60,\"required\":true}],\"rationale\":\"容量依据\","
+            "\"planned_effort_min\":60,\"required\":true,\"completion_criteria\":["
+            "{\"criterion_id\":\"c1\",\"description\":\"能复述核心概念\",\"weight\":1},"
+            "{\"criterion_id\":\"c2\",\"description\":\"能独立完成练习\",\"weight\":1}]}],"
+            "\"rationale\":\"容量依据\","
             "\"capacity_min\":120,\"reserve_min\":20,\"period_days\":3,"
             "\"goal_uid\":\"00000000-0000-0000-0000-0000000000ca\","
             "\"source_mode\":\"partially_grounded\"}")
@@ -460,7 +510,9 @@ private slots:
         provider.canned.ok = true;
         provider.canned.structuredJson = QStringLiteral(
             "{\"title\":\"本轮复习\",\"tasks\":[{\"title\":\"间隔复习任务\","
-            "\"planned_effort_min\":60,\"required\":true}],\"rationale\":\"容量依据\","
+            "\"planned_effort_min\":60,\"required\":true,\"completion_criteria\":["
+            "{\"criterion_id\":\"c1\",\"description\":\"能独立复述间隔复习要点\","
+            "\"weight\":1}]}],\"rationale\":\"容量依据\","
             "\"capacity_min\":120,\"reserve_min\":20,\"period_days\":3,"
             "\"goal_uid\":\"00000000-0000-0000-0000-0000000000ca\","
             "\"source_mode\":\"partially_grounded\"}")
@@ -482,6 +534,9 @@ private slots:
         QCOMPARE(tasks.size(), 1);
         QCOMPARE(QString::fromStdString(tasks.front().title),
                  QStringLiteral("间隔复习任务"));
+        QVERIFY(tasks.front().completionRuleJson.find("\"c1\"") != std::string::npos);
+        QVERIFY(tasks.front().completionRuleJson.find("\"rule_version\":1")
+                != std::string::npos);
 
         // 计划预测已写入（预测→实际→校准闭环输入端）
         const auto prediction = mels.latestPredictionOf(mel->uid);
@@ -573,11 +628,13 @@ private slots:
             std::string("{\"user_text\":\"这是回答\",\"source_mode\":\"ungrounded\"}");
         const auto pipeline = makePipeline(provider);
         const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
-        const auto result = pipeline->askAdvisor(userUid, "怎么复习操作系统？");
+        const auto result = pipeline->askAdvisor(userUid, "操作系统的分页是什么？");
         if (!result)
             QFAIL(qPrintable(QString::fromStdString(result.error().message + ": "
                                                     + result.error().detail)));
         QVERIFY(!result.value().decisionUid.empty());
+        QVERIFY2(provider.lastUserPrompt.find("先确认用户已经尝试什么") != std::string::npos,
+                 "advisor must guide before giving the answer");
 
         Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
         const auto decision = ai.findDecision(
@@ -609,31 +666,244 @@ private slots:
         QCOMPARE(jobCount.value(0).toInt(), 0);
     }
 
+    void planningRejectsForeignGoal()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        const auto pipeline = makePipeline(provider);
+        const auto otherUser =
+            *Domain::Uid::parse("00000000-0000-0000-0000-0000000000bb");
+        const auto route = pipeline->generateRouteProposal(otherUser, goalUid(), "");
+        QVERIFY(!route);
+        QCOMPARE(route.error().code, Application::ErrorCode::Permission);
+        const auto mel = pipeline->generateMelProposal(otherUser, goalUid(), std::nullopt);
+        QVERIFY(!mel);
+        QCOMPARE(mel.error().code, Application::ErrorCode::Permission);
+        QVERIFY2(provider.lastUserPrompt.empty(),
+                 "provider must not run for another user's goal");
+    }
+
+    void methodSuggestionsRejectForeignMel()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        QVERIFY(!melAndTask.first.empty());
+        FakeProvider provider;
+        provider.canned.ok = true;
+        const auto pipeline = makePipeline(provider);
+        const auto otherUser =
+            *Domain::Uid::parse("00000000-0000-0000-0000-0000000000bb");
+        const auto result = pipeline->generateMethodSuggestions(
+            otherUser, *Domain::Uid::parse(melAndTask.first));
+        QVERIFY(!result);
+        QCOMPARE(result.error().code, Application::ErrorCode::Permission);
+        QVERIFY2(provider.lastUserPrompt.empty(),
+                 "provider must not run for another user's MEL");
+    }
+
+    void advisorStudyPlanRequiresCourseRouteAndResources()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson = R"JSON({
+  "course": "计算机组成原理·课程期末",
+  "assumptions": ["剩余 7 天", "每天 2 小时", "已跟到 ch03"],
+  "route": [
+    {"title": "D1 真题定位", "objective": "找出高频失分块", "contents": ["近三年真题题型"],
+     "practice": "限时做一套并标注错因", "checkpoint": "列出三个最弱知识点", "effort_min": 120},
+    {"title": "D2-D4 存储与 CPU", "objective": "拿下 cache 与数据通路", "contents": ["cache 地址划分", "数据通路控制"],
+     "practice": "各做 5 道真题并手写过程", "checkpoint": "能独立算 AMAT 与画数据通路", "effort_min": 360},
+    {"title": "D5-D6 流水线与总线", "objective": "补齐计算题", "contents": ["流水线冒险", "总线带宽"],
+     "practice": "做两类专项题", "checkpoint": "正确率不低于 80%", "effort_min": 240}
+  ],
+  "resources": [
+    {"kind": "course", "title": "计算机组成原理（湖科大）", "provider": "B站/湖科大",
+     "use_for": "补 ch03 之后的数据通路与流水线", "priority": "high", "verification": "model_candidate"},
+    {"kind": "book", "title": "计算机组成原理（唐朔飞）", "provider": "高等教育出版社",
+     "use_for": "查 cache 与总线定义", "priority": "high", "verification": "textbook"},
+    {"kind": "problem_set", "title": "408 计算机组成原理历年真题", "provider": "全国统考真题",
+     "use_for": "按题型训练与限时模考", "priority": "high", "verification": "official"}
+  ],
+  "schedule": ["D1 真题定位", "D2-D4 存储与 CPU", "D5-D6 流水线与总线", "D7 复盘错题"],
+  "next_action": "今天先做一套真题并标出三个最弱知识点",
+  "user_text": "学习路线\nD1 真题定位：先做一套卷，找出三个最弱知识点。\nD2-D4 存储与 CPU：补 cache 地址划分和数据通路，每块做五道真题并手写过程。\nD5-D6 流水线与总线：练冒险判断、加速比和总线带宽，错题当天回看。\n资源清单\n1. 计算机组成原理（湖科大）：补 ch03 之后的数据通路与流水线。\n2. 计算机组成原理（唐朔飞）：查 cache 与总线定义。\n3. 408 计算机组成原理历年真题：按题型训练并限时模考。\n每天结束用一道题验收；做不对就回到对应阶段，不继续刷新题。",
+  "source_mode": "partially_grounded"
+})JSON";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto result = pipeline->askAdvisor(
+            userUid, "计组还有 7 天期末，怎么速成？");
+        if (!result)
+            QFAIL(qPrintable(QString::fromStdString(result.error().message + ": "
+                                                    + result.error().detail)));
+        QVERIFY2(provider.lastUserPrompt.find("课程学习规划助手") != std::string::npos,
+                 "plan questions must use the course-planning contract");
+        QVERIFY2(provider.lastUserPrompt.find("资源清单") != std::string::npos,
+                 "plan prompt must require a resource list");
+        QVERIFY2(provider.lastUserPrompt.find("_learning_context") != std::string::npos,
+                 "plan prompt must include the user's goals/MEL context");
+        QVERIFY(result.value().sourceMode != Domain::SourceMode::KnowledgeGrounded);
+        const auto parsed = QJsonDocument::fromJson(
+            QByteArray::fromStdString(result.value().userText)).object();
+        QCOMPARE(parsed.value(QStringLiteral("course")).toString(),
+                 QStringLiteral("计算机组成原理·课程期末"));
+        QCOMPARE(parsed.value(QStringLiteral("route")).toArray().size(), 3);
+        QCOMPARE(parsed.value(QStringLiteral("resources")).toArray().size(), 3);
+        QVERIFY(parsed.value(QStringLiteral("user_text"))
+                    .toString()
+                    .contains(QStringLiteral("学习路线")));
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(result.value().decisionUid)).ok);
+
+        // 结构齐全但正文仍是通用学习建议，也必须被语义门禁拒绝。
+        QJsonObject genericPlan = parsed;
+        genericPlan.insert(QStringLiteral("user_text"),
+                           QStringLiteral("先调整心态，使用番茄钟。"));
+        genericPlan.insert(QStringLiteral("source_mode"), QStringLiteral("ungrounded"));
+        FakeProvider genericProvider;
+        genericProvider.canned.ok = true;
+        genericProvider.canned.structuredJson =
+            QJsonDocument(genericPlan).toJson(QJsonDocument::Compact).toStdString();
+        const auto genericPipeline = makePipeline(genericProvider);
+        const auto rejected = genericPipeline->askAdvisor(
+            userUid, "计组还有 7 天期末，怎么速成？");
+        QVERIFY(!rejected);
+        QVERIFY2(rejected.error().message.find("study plan rejected") != std::string::npos,
+                 "generic text must be rejected by the study-plan gate");
+    }
+
+    void advisorExplicitMethodologyBypassesStudyPlan()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            R"JSON({"user_text":"通用方法论：先降低启动成本，并标注适用条件与局限。","source_mode":"ungrounded"})JSON";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        // 同时含“鸡汤”和“怎么学习”：显式通用意图优先，不得触发课程规划。
+        const auto result = pipeline->askAdvisor(
+            userUid, "给我看看鸡汤类的方法论，顺便说说怎么学习心态");
+        if (!result)
+            QFAIL(qPrintable(QString::fromStdString(result.error().message + ": "
+                                                    + result.error().detail)));
+        QVERIFY2(provider.lastUserPrompt.find("通用方法") != std::string::npos,
+                 "generic methodology prompt must allow generic advice");
+        QVERIFY2(provider.lastUserPrompt.find("课程学习规划助手") == std::string::npos,
+                 "explicit methodology request must bypass the course-plan contract");
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(result.value().decisionUid)).ok);
+    }
+
+    void advisorKnowledgeResourceQuestionStaysGeneric()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            R"JSON({"user_text":"知识库当前有条目摘要，不是课程规划。","source_mode":"ungrounded"})JSON";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto result = pipeline->askAdvisor(userUid, "知识库有哪些资源？");
+        if (!result)
+            QFAIL(qPrintable(QString::fromStdString(result.error().message)));
+        QVERIFY2(provider.lastUserPrompt.find("课程学习规划助手") == std::string::npos,
+                 "knowledge-base resource query must not become a course plan");
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(result.value().decisionUid)).ok);
+    }
+
+    void advisorConversationContextCarriesPreviousTurns()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            R"JSON({"user_text":"分页把物理内存切成固定大小的页框。","source_mode":"ungrounded"})JSON";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto first = pipeline->askAdvisor(userUid, "操作系统的分页是什么？");
+        if (!first)
+            QFAIL(qPrintable(QString::fromStdString(first.error().message + ": "
+                                                    + first.error().detail)));
+        const auto second = pipeline->askAdvisor(userUid, "那它和分段有什么区别？");
+        if (!second)
+            QFAIL(qPrintable(QString::fromStdString(second.error().message + ": "
+                                                    + second.error().detail)));
+        QVERIFY2(provider.lastUserPrompt.find("_conversation_context") != std::string::npos,
+                 "follow-up must carry conversation context");
+        QVERIFY2(provider.lastUserPrompt.find("操作系统的分页是什么") != std::string::npos,
+                 "previous user turn must be present");
+        QVERIFY2(provider.lastUserPrompt.find("分页把物理内存") != std::string::npos,
+                 "previous assistant turn must be present");
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(first.value().decisionUid)).ok);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(second.value().decisionUid)).ok);
+    }
+
+    void advisorConversationSinceExcludesOlderTurns()
+    {
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            R"JSON({"user_text":"旧回答不应进入新话题。","source_mode":"ungrounded"})JSON";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto first = pipeline->askAdvisor(userUid, "操作系统的分页是什么？");
+        if (!first)
+            QFAIL(qPrintable(QString::fromStdString(first.error().message)));
+        const auto second = pipeline->askAdvisor(
+            userUid, "那分段呢？", "2999-01-01T00:00:00Z");
+        if (!second)
+            QFAIL(qPrintable(QString::fromStdString(second.error().message)));
+        QVERIFY2(provider.lastUserPrompt.find("操作系统的分页是什么")
+                     == std::string::npos,
+                 "a new-topic boundary must exclude older turns");
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(first.value().decisionUid)).ok);
+        QVERIFY(ai.deleteDecision(*Domain::Uid::parse(second.value().decisionUid)).ok);
+    }
+
     void progressReviewPipelineAndAdopt()
     {
         const auto melAndTask = createMelWithSpacedRepetitionTask();
         QVERIFY(!melAndTask.first.empty() && !melAndTask.second.empty());
         const auto melUid = *Domain::Uid::parse(melAndTask.first);
-        Q_UNUSED(melUid)
+
+        // 第二个必需任务未被汇报提及，必须保持 0；MEL 按计划分钟加权，不能算简单平均。
+        Infrastructure::SqlMelRepository weightedRepo(
+            DatabaseManager::instance().database(), m_clock);
+        Domain::MelTask unmentioned;
+        unmentioned.uid = m_uids.next();
+        unmentioned.melId = melUid;
+        unmentioned.title = QStringLiteral("未被提及的必需任务").toStdString();
+        unmentioned.description = QStringLiteral("保持原状").toStdString();
+        unmentioned.plannedEffortMin = 30;
+        unmentioned.required = true;
+        unmentioned.completionRuleJson = "{}";
+        unmentioned.sequenceNo = 2;
+        QVERIFY(weightedRepo.insertTask(unmentioned).ok);
 
         FakeProvider provider;
         provider.canned.ok = true;
         provider.canned.structuredJson =
-            std::string("{\"observations\":[\"任务完成过半\"],\"task_updates\":[")
+            std::string("{\"observations\":[\"能复述核心概念，练习情况未知\"],"
+                        "\"task_updates\":[")
             + "{\"task_uid\":\"" + melAndTask.second
-            + "\",\"progress\":0.5,\"state\":\"active\",\"actual_minutes\":30,"
-              "\"rationale\":\"用户报告进展顺利\"}],\"mel_progress\":0.5,"
-              "\"learned_contents\":[\"间隔复习\"],\"next_action\":\"完成剩余练习\","
-              "\"execution_complete\":false,\"user_text\":\"接下来建议…\","
+            + "\",\"activity_observed\":true,\"actual_minutes\":30,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"met\","
+              "\"evidence_quote\":\"我能复述核心概念\",\"rationale\":\"原文明确说明\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"汇报未提及练习\"}],"
+              "\"method_suggestions\":[]}],"
+              "\"judgement_calls\":[],\"learned_contents\":[\"核心概念\"],"
+              "\"next_action\":\"完成一组独立练习\",\"user_text\":\"接下来建议…\","
               "\"source_mode\":\"partially_grounded\"}";
         const auto pipeline = makePipeline(provider);
         const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
         const auto result = pipeline->reviewProgress(userUid, melUid,
-                                                     "间隔复习进展顺利");
+                                                     "我能复述核心概念，间隔复习进展顺利");
         if (!result)
             QFAIL(qPrintable(QString::fromStdString(result.error().message + ": "
                                                     + result.error().detail)));
-        QVERIFY2(provider.lastUserPrompt.find("间隔复习进展顺利") != std::string::npos,
+        QVERIFY2(provider.lastUserPrompt.find("我能复述核心概念") != std::string::npos,
                  "report text must be injected into the prompt");
         QVERIFY2(provider.lastUserPrompt.find(melAndTask.second) != std::string::npos,
                  "task uid list must be injected into the prompt");
@@ -659,10 +929,240 @@ private slots:
 
         QSqlQuery taskQ(DatabaseManager::instance().database());
         taskQ.prepare(QStringLiteral(
-            "SELECT progress FROM mel_tasks_v4 WHERE uid=?"));
+            "SELECT progress,completion_rule_json FROM mel_tasks_v4 WHERE uid=?"));
         taskQ.addBindValue(QString::fromStdString(melAndTask.second));
         QVERIFY(taskQ.exec() && taskQ.next());
         QCOMPARE(taskQ.value(0).toDouble(), 0.5);
+        const auto rule = taskQ.value(1).toString();
+        QVERIFY(rule.contains(QStringLiteral("\"c1\":\"met\"")));
+        QVERIFY(!rule.contains(QStringLiteral("\"c2\":\"met\"")));
+        QVERIFY(after->selectedJson);
+        const auto selected = QJsonDocument::fromJson(
+            QByteArray::fromStdString(*after->selectedJson)).object();
+        // (60min * 0.5 + 30min * 0) / 90min = 1/3，而非两个任务的 0.25 或 AI 自报值。
+        QVERIFY(qAbs(selected.value(QStringLiteral("mel_progress")).toDouble() - 1.0 / 3.0)
+                < 1e-9);
+        const auto projectedTasks = weightedRepo.tasksOf(melUid);
+        const auto untouched = std::find_if(projectedTasks.begin(), projectedTasks.end(),
+                                            [&](const auto &task) {
+                                                return task.uid.value() == unmentioned.uid.value();
+                                            });
+        QVERIFY(untouched != projectedTasks.end());
+        QCOMPARE(untouched->progress, 0.0);
+
+        Infrastructure::SqlMelRepository melRepo(DatabaseManager::instance().database(), m_clock);
+        const auto reports = melRepo.progressReportsOf(melUid, 10);
+        QCOMPARE(reports.size(), 1);
+        QCOMPARE(reports.front().text, std::string("我能复述核心概念，间隔复习进展顺利"));
+        QCOMPARE(melRepo.actualMinutesOf(melUid), 30);
+
+        // 已采用的原文不能再生成第二份解释，否则分钟/进度事件会重复累加。
+        const auto reanalyzed =
+            pipeline->reviewSavedProgress(userUid, melUid, reports.front().uid);
+        QVERIFY(!reanalyzed);
+        QVERIFY(reanalyzed.error().code == Application::ErrorCode::Conflict);
+        QCOMPARE(melRepo.actualMinutesOf(melUid), 30);
+        QCOMPARE(melRepo.progressReportsOf(melUid, 10).size(), 1);
+    }
+
+    void adoptRejectsTaskOutsideInterpretationSelection()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"证据不足\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"证据不足\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补证据\","
+              "\"user_text\":\"需补充证据\",\"source_mode\":\"ungrounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto reviewed = pipeline->reviewProgress(userUid, melUid, "做了一点");
+        if (!reviewed)
+            QFAIL(qPrintable(QString::fromStdString(reviewed.error().message)));
+        const auto decisionUid = *Domain::Uid::parse(reviewed.value().decisionUid);
+        const std::vector<Domain::Uid> invalidSelection{m_uids.next()};
+        const auto rejected = pipeline->adoptProgressReview(decisionUid, invalidSelection);
+        QVERIFY(!rejected);
+        QVERIFY(rejected.error().code == Application::ErrorCode::Validation);
+        const auto bypass = pipeline->markDecision(decisionUid.value(), "accepted", std::nullopt);
+        QVERIFY(!bypass);
+        QVERIFY(bypass.error().code == Application::ErrorCode::Validation);
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        QCOMPARE(repo.tasksOf(melUid).front().progress, 0.0);
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        const auto decision = ai.findDecision(decisionUid);
+        QVERIFY(decision && decision->userStatus == Domain::DecisionUserStatus::Pending);
+        QVERIFY(!decision->selectedJson);
+
+        // 非空且属于候选的勾选必须真正被采用（对应 QML 传参修复）。
+        const std::vector<Domain::Uid> validSelection{
+            *Domain::Uid::parse(melAndTask.second)};
+        const auto adopted =
+            pipeline->adoptProgressReview(decisionUid, validSelection);
+        QVERIFY(adopted);
+        QCOMPARE(adopted.value(), 1);
+        const auto accepted = ai.findDecision(decisionUid);
+        QVERIFY(accepted && accepted->userStatus == Domain::DecisionUserStatus::Accepted);
+    }
+
+    void legacyProgressIsNotLoweredByUnknownCriteria()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        auto task = repo.tasksOf(melUid).front();
+        task.progress = 0.6;
+        task.state = Domain::MelTaskState::Active;
+        task.completionRuleJson =
+            "{\"rule_version\":1,\"criteria\":["
+            "{\"criterion_id\":\"c1\",\"description\":\"能复述\",\"weight\":1},"
+            "{\"criterion_id\":\"c2\",\"description\":\"能练习\",\"weight\":1}],"
+            "\"state\":{}}";
+        QVERIFY(repo.updateTask(task, task.revision).ok);
+
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"只确认概念\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"met\","
+              "\"evidence_quote\":\"完成概念\",\"rationale\":\"原文有证据\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"未提练习\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补练习\","
+              "\"user_text\":\"保留旧进度基线\",\"source_mode\":\"partially_grounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto reviewed = pipeline->reviewProgress(userUid, melUid,
+                                                       "完成概念，练习未知");
+        if (!reviewed)
+            QFAIL(qPrintable(QString::fromStdString(reviewed.error().message)));
+        const auto adopted = pipeline->adoptProgressReview(
+            *Domain::Uid::parse(reviewed.value().decisionUid));
+        QVERIFY(adopted);
+        const auto after = repo.tasksOf(melUid).front();
+        QVERIFY(after.progress >= 0.6);
+        QVERIFY(after.state == Domain::MelTaskState::Active);
+
+        // 第二次只给 unknown，不能把第一次已确认的 0.6 降回 0.5。
+        FakeProvider unknownProvider;
+        unknownProvider.canned.ok = true;
+        unknownProvider.canned.structuredJson =
+            std::string("{\"observations\":[\"仍未知\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":false,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"未提概念\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"未提练习\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"继续\","
+              "\"user_text\":\"unknown 不撤销进度\",\"source_mode\":\"ungrounded\"}";
+        const auto secondPipeline = makePipeline(unknownProvider);
+        const auto secondReview =
+            secondPipeline->reviewProgress(userUid, melUid, "今天没有新信息");
+        QVERIFY(secondReview);
+        QVERIFY(secondPipeline->adoptProgressReview(
+            *Domain::Uid::parse(secondReview.value().decisionUid)));
+        QVERIFY(repo.tasksOf(melUid).front().progress >= 0.6);
+    }
+
+    void adoptRejectsMelWithoutRequiredTask()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        auto task = repo.tasksOf(melUid).front();
+        task.required = false;
+        QVERIFY(repo.updateTask(task, task.revision).ok);
+
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"只做了一点\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"证据不足\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补必需任务\","
+              "\"user_text\":\"当前计划没有必需任务\",\"source_mode\":\"ungrounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto reviewed = pipeline->reviewProgress(userUid, melUid, "只做了一点");
+        QVERIFY(reviewed);
+        const auto decisionUid = *Domain::Uid::parse(reviewed.value().decisionUid);
+        const auto adopted = pipeline->adoptProgressReview(decisionUid);
+        QVERIFY(!adopted);
+        QVERIFY(adopted.error().code == Application::ErrorCode::Validation);
+        QCOMPARE(repo.tasksOf(melUid).front().progress, 0.0);
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        const auto decision = ai.findDecision(decisionUid);
+        QVERIFY(decision && decision->userStatus == Domain::DecisionUserStatus::Pending);
+    }
+
+    void progressReportSurvivesAiFailureAndRetryWithoutDuplicating()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        QVERIFY(!melAndTask.first.empty() && !melAndTask.second.empty());
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+
+        FakeProvider provider;
+        provider.canned.ok = false;
+        provider.canned.errorMessage = "offline";
+        const auto pipeline = makePipeline(provider);
+        const auto failed = pipeline->reviewProgress(userUid, melUid, "只保存原文，耗时未知");
+        QVERIFY(!failed);
+        QVERIFY(failed.error().detail.find("report_event_uid") != std::string::npos);
+
+        Infrastructure::SqlMelRepository melRepo(DatabaseManager::instance().database(), m_clock);
+        auto reports = melRepo.progressReportsOf(melUid, 10);
+        QCOMPARE(reports.size(), 1);
+        QCOMPARE(reports.front().text, std::string("只保存原文，耗时未知"));
+
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"无法判断准则\"],\"task_updates\":[{")
+            + "\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\",\"evidence_quote\":\"\","
+              "\"rationale\":\"原文未说明\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"unknown\",\"evidence_quote\":\"\","
+              "\"rationale\":\"原文未说明\"}],\"method_suggestions\":[]}],"
+              "\"judgement_calls\":[{\"task_uid\":\"" + melAndTask.second
+            + "\",\"criterion_id\":\"c1\",\"question\":\"哪些内容已经能复述？\","
+              "\"reason\":\"需要用户补充\"}],\"learned_contents\":[],"
+              "\"next_action\":\"补充一个具体例子\",\"user_text\":\"需要补充\","
+              "\"source_mode\":\"ungrounded\"}";
+        const auto retried = pipeline->reviewSavedProgress(userUid, melUid, reports.front().uid);
+        if (!retried)
+            QFAIL(qPrintable(QString::fromStdString(retried.error().message + ": "
+                                                     + retried.error().detail)));
+        reports = melRepo.progressReportsOf(melUid, 10);
+        QCOMPARE(reports.size(), 1);
+
+        const auto adopted = pipeline->adoptProgressReview(
+            *Domain::Uid::parse(retried.value().decisionUid));
+        QVERIFY(adopted);
+        QCOMPARE(melRepo.actualMinutesOf(melUid), 0);
+        const auto tasks = melRepo.tasksOf(melUid);
+        QCOMPARE(tasks.size(), 1);
+        QCOMPARE(tasks.front().progress, 0.0);
+        QVERIFY(tasks.front().completionRuleJson.find("\"c1\":\"met\"") == std::string::npos);
     }
 
     void progressReviewRejectsFabricatedMethod()
@@ -675,15 +1175,162 @@ private slots:
         provider.canned.ok = true;
         provider.canned.structuredJson =
             "{\"observations\":[\"x\"],\"task_updates\":[{\"task_uid\":"
-            "\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"progress\":1,"
-            "\"state\":\"completed\",\"actual_minutes\":0,\"rationale\":\"x\"}],"
-            "\"mel_progress\":1,\"learned_contents\":[],\"next_action\":\"x\","
-            "\"execution_complete\":true,\"user_text\":\"y\",\"source_mode\":\"ungrounded\"}";
+            "\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"activity_observed\":true,"
+            "\"actual_minutes\":null,\"criterion_updates\":[{\"criterion_id\":\"c1\","
+            "\"status\":\"met\",\"evidence_quote\":\"x\",\"rationale\":\"x\"}],"
+            "\"method_suggestions\":[]}],\"judgement_calls\":[],\"learned_contents\":[],"
+            "\"next_action\":\"x\",\"user_text\":\"y\",\"source_mode\":\"ungrounded\"}";
         const auto pipeline = makePipeline(provider);
         const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
         const auto result = pipeline->reviewProgress(userUid, melUid, "间隔复习进展顺利");
         QVERIFY(!result);
         QVERIFY(result.error().code == Application::ErrorCode::Validation);
+    }
+
+    void progressReviewRejectsFabricatedEvidenceQuote()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"模型声称完成\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"met\","
+              "\"evidence_quote\":\"我完成了全部练习\",\"rationale\":\"模型编造\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补充真实证据\","
+              "\"user_text\":\"证据引用不在原文中\",\"source_mode\":\"ungrounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto rejected = pipeline->reviewProgress(userUid, melUid, "只做了一点");
+        QVERIFY(!rejected);
+        QVERIFY(rejected.error().code == Application::ErrorCode::Validation);
+        const QString evidenceError = QString::fromStdString(
+            rejected.error().message + " | " + rejected.error().detail);
+        QVERIFY2(evidenceError.contains(QStringLiteral("literal excerpt")),
+                 qPrintable(evidenceError));
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        QCOMPARE(repo.progressReportsOf(melUid, 10).size(), 1);
+        QCOMPARE(repo.tasksOf(melUid).front().progress, 0.0);
+    }
+
+    void progressReviewRejectsFractionalMinutes()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"练习半小时多\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":30.5,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"证据不足\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补证据\","
+              "\"user_text\":\"耗时需为整数分钟\",\"source_mode\":\"partially_grounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto rejected = pipeline->reviewProgress(userUid, melUid, "练习半小时多");
+        QVERIFY(!rejected);
+        QVERIFY(rejected.error().code == Application::ErrorCode::Validation);
+        const QString error = QString::fromStdString(
+            rejected.error().message + " | " + rejected.error().detail);
+        QVERIFY2(error.contains(QStringLiteral("whole minute")), qPrintable(error));
+    }
+
+    void progressReviewRejectsAuthoritativeAiProgress()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"progress\":1.0,\"state\":\"completed\","
+                        "\"observations\":[\"做过练习\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"progress\":0.97,\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"不足以判断\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补充证据\","
+              "\"user_text\":\"\",\"source_mode\":\"partially_grounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto rejected = pipeline->reviewProgress(userUid, melUid, "做过练习");
+        QVERIFY(!rejected);
+        QVERIFY(rejected.error().code == Application::ErrorCode::Validation);
+        const QString authoritativeError = QString::fromStdString(
+            rejected.error().message + " | " + rejected.error().detail);
+        QVERIFY2(authoritativeError.contains(QStringLiteral("authoritative field")),
+                 qPrintable(authoritativeError));
+        QVERIFY(rejected.error().detail.find("report_event_uid=") != std::string::npos);
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        QCOMPARE(repo.progressReportsOf(melUid, 10).size(), 1);
+        const auto task = repo.tasksOf(melUid).front();
+        QCOMPARE(task.progress, 0.0);
+    }
+
+    void pausedMelAutoResumesThenCompletes()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        Infrastructure::SqlMelRepository repo(DatabaseManager::instance().database(), m_clock);
+        Application::MelUseCases lifecycle(repo, m_uids, m_clock);
+        const auto active = repo.findByUid(melUid);
+        QVERIFY(active);
+        const auto paused = lifecycle.pauseMel(melUid, active->revision);
+        if (!paused)
+            QFAIL(qPrintable(QString::fromStdString(paused.error().message)));
+
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"概念和练习均独立完成\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":20,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"met\","
+              "\"evidence_quote\":\"概念\",\"rationale\":\"能独立复述\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"met\","
+              "\"evidence_quote\":\"练习\",\"rationale\":\"能独立完成\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[\"概念与练习\"],\"next_action\":\"恢复后确认完成\","
+              "\"user_text\":\"准则已满足，但需先恢复 MEL\",\"source_mode\":\"partially_grounded\"}";
+        const auto pipeline = makePipeline(provider);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto reviewed = pipeline->reviewProgress(userUid, melUid, "概念和练习均独立完成");
+        if (!reviewed)
+            QFAIL(qPrintable(QString::fromStdString(reviewed.error().message)));
+        const auto decisionUid = *Domain::Uid::parse(reviewed.value().decisionUid);
+        const auto adopted = pipeline->adoptProgressReview(decisionUid);
+        if (!adopted)
+            QFAIL(qPrintable(QString::fromStdString(adopted.error().message + ": "
+                                                    + adopted.error().detail)));
+        QCOMPARE(adopted.value(), 1);
+
+        const auto after = repo.findByUid(melUid);
+        QVERIFY(after && after->state == Domain::MelState::ExecutionComplete);
+        QCOMPARE(repo.tasksOf(melUid).front().progress, 1.0);
+        QCOMPARE(repo.actualMinutesOf(melUid), 20);
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        const auto decision = ai.findDecision(decisionUid);
+        QVERIFY(decision && decision->userStatus == Domain::DecisionUserStatus::Accepted);
+        QVERIFY(decision->selectedJson);
+        QSqlQuery transitions(DatabaseManager::instance().database());
+        transitions.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM mel_transitions_v4 WHERE mel_id="
+            "(SELECT id FROM mels_v4 WHERE uid=?) AND trigger IN "
+            "('progress_interpretation_resume','progress_interpretation_confirmed')"));
+        transitions.addBindValue(QString::fromStdString(melUid.value()));
+        QVERIFY(transitions.exec() && transitions.next());
+        QCOMPARE(transitions.value(0).toInt(), 2);
+        QCOMPARE(repo.progressReportsOf(melUid, 10).size(), 1);
     }
 
     void progressReviewRejectsNonExecutableMel()
@@ -756,7 +1403,7 @@ private slots:
             std::string("{\"user_text\":\"这是回答\",\"source_mode\":\"ungrounded\"}");
         const auto pipeline = makePipeline(provider);
         const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
-        const auto advisor = pipeline->askAdvisor(userUid, "怎么复习操作系统？");
+        const auto advisor = pipeline->askAdvisor(userUid, "间隔复习有哪些争议？");
         if (!advisor)
             QFAIL(qPrintable(QString::fromStdString(advisor.error().message + ": "
                                                     + advisor.error().detail)));
@@ -767,6 +1414,9 @@ private slots:
             *Domain::Uid::parse(advisor.value().decisionUid));
         QVERIFY(decision);
         QCOMPARE(decision->warningJson, std::string("{\"conflict\":true}"));
+        const auto conflictSnapshot = QJsonDocument::fromJson(
+            QByteArray::fromStdString(decision->inputSnapshotJson)).object();
+        QVERIFY(!conflictSnapshot.value(QStringLiteral("knowledge_titles")).toArray().isEmpty());
 
         // 路线候选同样传播
         FakeProvider routeProvider;
@@ -967,6 +1617,404 @@ private slots:
         detail.addBindValue(QString::fromStdString(stageUid.value()));
         QVERIFY(detail.exec() && detail.next());
         QCOMPARE(detail.value(0).toInt(), 0);
+    }
+
+    void rawReportSurvivesDatabaseRestartAndRemainsReviewable()
+    {
+        const auto melAndTask = createMelWithSpacedRepetitionTask();
+        const auto melUid = *Domain::Uid::parse(melAndTask.first);
+        FakeProvider failure;
+        failure.canned.ok = false;
+        auto pipeline = makePipeline(failure);
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        const auto failed = pipeline->reviewProgress(userUid, melUid, "重启后应仍可分析的原文");
+        QVERIFY(!failed);
+        QVERIFY(failed.error().detail.find("report_event_uid=") != std::string::npos);
+
+        Domain::Uid reportUid;
+        {
+            Infrastructure::SqlMelRepository beforeRestart(
+                DatabaseManager::instance().database(), m_clock);
+            const auto before = beforeRestart.progressReportsOf(melUid, 10);
+            QCOMPARE(before.size(), 1);
+            reportUid = before.front().uid;
+        }
+
+        // 销毁所有持有 QSqlDatabase 句柄的对象，模拟进程重启而不是复用连接。
+        pipeline.reset();
+        m_aiRepo.reset();
+        m_gateway.reset();
+        m_retrieval.reset();
+        m_goalsRepo.reset();
+        m_melsRepo.reset();
+        m_routesRepo.reset();
+        m_statesRepo.reset();
+        m_manifestsRepo.reset();
+        m_knowledgeRepo.reset();
+        m_unitOfWork.reset();
+        DatabaseManager::instance().closeConnection();
+        QVERIFY2(DatabaseManager::instance().open(),
+                 qPrintable(DatabaseManager::instance().lastError()));
+        Infrastructure::SqlMelRepository afterRestart(DatabaseManager::instance().database(),
+                                                      m_clock);
+        const auto after = afterRestart.progressReportsOf(melUid, 10);
+        QCOMPARE(after.size(), 1);
+        QCOMPARE(after.front().uid, reportUid);
+        QCOMPARE(after.front().text, std::string("重启后应仍可分析的原文"));
+        QVERIFY(afterRestart.findProgressReport(reportUid).has_value());
+
+        FakeProvider provider;
+        provider.canned.ok = true;
+        provider.canned.structuredJson =
+            std::string("{\"observations\":[\"重开后仍能解释\"],\"task_updates\":[")
+            + "{\"task_uid\":\"" + melAndTask.second
+            + "\",\"activity_observed\":true,\"actual_minutes\":null,"
+              "\"criterion_updates\":["
+              "{\"criterion_id\":\"c1\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"证据不足\"},"
+              "{\"criterion_id\":\"c2\",\"status\":\"unknown\","
+              "\"evidence_quote\":\"\",\"rationale\":\"证据不足\"}],"
+              "\"method_suggestions\":[]}],\"judgement_calls\":[],"
+              "\"learned_contents\":[],\"next_action\":\"补充证据\","
+              "\"user_text\":\"原文已恢复，需补充证据\",\"source_mode\":\"partially_grounded\"}";
+        pipeline = makePipeline(provider);
+        const auto reviewed =
+            pipeline->reviewSavedProgress(userUid, melUid, reportUid);
+        if (!reviewed)
+            QFAIL(qPrintable(QString::fromStdString(reviewed.error().message + ": "
+                                                    + reviewed.error().detail)));
+        Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+        const auto decision = ai.findDecision(
+            *Domain::Uid::parse(reviewed.value().decisionUid));
+        QVERIFY(decision);
+        const auto snapshot = QJsonDocument::fromJson(
+            QByteArray::fromStdString(decision->inputSnapshotJson)).object();
+        QCOMPARE(snapshot.value(QStringLiteral("report_event_uid")).toString(),
+                 QString::fromStdString(reportUid.value()));
+        QCOMPARE(afterRestart.progressReportsOf(melUid, 10).size(), 1);
+    }
+
+    void openDatasetOuladProjection()
+    {
+        const QString base = QStringLiteral(PERSONOS_OULAD_FIXTURE_DIR);
+        const auto assessmentRows = readOuladCsv(base + QStringLiteral("/assessments.csv"));
+        const auto scoreRows = readOuladCsv(base + QStringLiteral("/studentAssessment.csv"));
+        const auto infoRows = readOuladCsv(base + QStringLiteral("/studentInfo.csv"));
+        if (assessmentRows.size() < 2 || scoreRows.size() < 2 || infoRows.size() < 2)
+            QFAIL(qPrintable(QStringLiteral("OULAD fixture missing under %1").arg(base)));
+        const auto indexOf = [](const QStringList &header, const QString &name) {
+            const int index = header.indexOf(name);
+            Q_ASSERT(index >= 0);
+            return index;
+        };
+        const int aId = indexOf(assessmentRows.front(), QStringLiteral("id_assessment"));
+        const int aType = indexOf(assessmentRows.front(), QStringLiteral("assessment_type"));
+        const int aWeight = indexOf(assessmentRows.front(), QStringLiteral("weight"));
+        struct AssessmentRow
+        {
+            QString id;
+            QString type;
+            double weight = 0.0;
+        };
+        QList<AssessmentRow> assessments;
+        for (int i = 1; i < assessmentRows.size(); ++i)
+            if (assessmentRows[i].size() > aWeight)
+                assessments.append({assessmentRows[i][aId], assessmentRows[i][aType],
+                                    assessmentRows[i][aWeight].toDouble()});
+        QCOMPARE(assessments.size(), 6);
+
+        const int sAssessment = indexOf(scoreRows.front(), QStringLiteral("id_assessment"));
+        const int sStudent = indexOf(scoreRows.front(), QStringLiteral("id_student"));
+        const int sScore = indexOf(scoreRows.front(), QStringLiteral("score"));
+        QHash<QString, QHash<QString, double>> scores;
+        for (int i = 1; i < scoreRows.size(); ++i)
+            if (scoreRows[i].size() > sScore && !scoreRows[i][sScore].isEmpty())
+                scores[scoreRows[i][sStudent]][scoreRows[i][sAssessment]] =
+                    scoreRows[i][sScore].toDouble();
+
+        const int iStudent = indexOf(infoRows.front(), QStringLiteral("id_student"));
+        QStringList students;
+        for (int i = 1; i < infoRows.size(); ++i)
+            if (infoRows[i].size() > iStudent
+                && !students.contains(infoRows[i][iStudent]))
+                students.append(infoRows[i][iStudent]);
+        QCOMPARE(students.size(), 100);
+
+        QSqlQuery manifestVersion(DatabaseManager::instance().database());
+        QVERIFY(manifestVersion.exec(QStringLiteral(
+            "SELECT uid FROM domain_manifest_versions_v3 WHERE version_no=1")));
+        QVERIFY(manifestVersion.next());
+        const auto userUid = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        Infrastructure::SqlMelRepository mels(DatabaseManager::instance().database(), m_clock);
+        Application::MelUseCases melUseCases(mels, m_uids, m_clock);
+        FakeProvider provider;
+        provider.canned.ok = true;
+        int checkedStudents = 0;
+        for (const auto &student : students) {
+            Application::MelUseCases::CreateInput input;
+            input.userId = userUid;
+            input.goalId = goalUid();
+            input.manifestVersionId = *Domain::Uid::parse(
+                manifestVersion.value(0).toString().toStdString());
+            input.title = QStringLiteral("OULAD AAA 2013J student %1").arg(student).toStdString();
+            input.plannedStartAt = "2026-11-01T00:00:00Z";
+            input.plannedEndAt = "2026-11-08T00:00:00Z";
+            input.capacityMin = 600;
+            input.reserveMin = 60;
+            input.rationale = "OULAD 公开测评回放";
+            QList<int> taskEfforts;
+            for (int i = 0; i < assessments.size(); ++i) {
+                Domain::MelTask task;
+                task.title = QStringLiteral("OULAD assessment %1 (%2)")
+                                 .arg(assessments[i].id, assessments[i].type)
+                                 .toStdString();
+                task.sequenceNo = i;
+                task.required = true;
+                task.plannedEffortMin = qMax(1, qRound(assessments[i].weight * 10.0));
+                taskEfforts.append(task.plannedEffortMin);
+                QJsonObject criterion{
+                    {QStringLiteral("criterion_id"), QStringLiteral("assessment")},
+                    {QStringLiteral("description"), QStringLiteral("score >= 40")},
+                    {QStringLiteral("weight"), 1.0}};
+                QJsonObject rule{
+                    {QStringLiteral("rule_version"), 1},
+                    {QStringLiteral("criteria"), QJsonArray{criterion}},
+                    {QStringLiteral("state"), QJsonObject{}}};
+                task.completionRuleJson =
+                    QJsonDocument(rule).toJson(QJsonDocument::Compact).toStdString();
+                input.tasks.push_back(task);
+            }
+            const auto created = melUseCases.createMelProposal(input);
+            if (!created)
+                QFAIL(qPrintable(QString::fromStdString(created.error().message + ": "
+                                                        + created.error().detail)));
+            const auto melUid = created.value().mel.uid;
+            QVERIFY(melUseCases.submitForConfirmation(melUid, 1));
+            QVERIFY(melUseCases.confirmAndActivate(melUid, 2));
+            const auto tasks = mels.tasksOf(melUid);
+            QCOMPARE(tasks.size(), assessments.size());
+
+            const auto &studentScores = scores.value(student);
+            QStringList reportParts;
+            QJsonArray updates;
+            double weighted = 0.0;
+            double totalWeight = 0.0;
+            for (const int effort : taskEfforts)
+                totalWeight += effort;
+            for (int i = 0; i < assessments.size(); ++i) {
+                const auto &assessment = assessments[i];
+                const auto scoreIt = studentScores.constFind(assessment.id);
+                QJsonObject update{
+                    {QStringLiteral("task_uid"), QString::fromStdString(tasks[i].uid.value())},
+                    {QStringLiteral("actual_minutes"), QJsonValue::Null},
+                    {QStringLiteral("method_suggestions"), QJsonArray{}}};
+                QJsonObject criterion{
+                    {QStringLiteral("criterion_id"), QStringLiteral("assessment")}};
+                if (scoreIt == studentScores.constEnd()) {
+                    reportParts.append(QStringLiteral("assessment %1 no submission")
+                                           .arg(assessment.id));
+                    update.insert(QStringLiteral("activity_observed"), false);
+                    criterion.insert(QStringLiteral("status"), QStringLiteral("unknown"));
+                    criterion.insert(QStringLiteral("evidence_quote"), QString());
+                    criterion.insert(QStringLiteral("rationale"),
+                                     QStringLiteral("OULAD 无提交记录"));
+                } else {
+                    const double score = scoreIt.value();
+                    const QString scoreText = QString::number(score, 'g', 10);
+                    const bool met = score >= 40.0;
+                    reportParts.append(QStringLiteral("assessment %1 score %2")
+                                           .arg(assessment.id, scoreText));
+                    update.insert(QStringLiteral("activity_observed"), true);
+                    criterion.insert(QStringLiteral("status"),
+                                     met ? QStringLiteral("met") : QStringLiteral("not_met"));
+                    criterion.insert(QStringLiteral("evidence_quote"),
+                                     QStringLiteral("score %1").arg(scoreText));
+                    criterion.insert(QStringLiteral("rationale"),
+                                     QStringLiteral("OULAD assessment score"));
+                    const double progress = met ? 1.0 : 0.0;
+                    weighted += taskEfforts[i] * progress;
+                }
+                update.insert(QStringLiteral("criterion_updates"),
+                              QJsonArray{criterion});
+                updates.append(update);
+            }
+            QJsonObject candidate{
+                {QStringLiteral("observations"), QJsonArray{QStringLiteral("OULAD replay")}},
+                {QStringLiteral("task_updates"), updates},
+                {QStringLiteral("judgement_calls"), QJsonArray{}},
+                {QStringLiteral("learned_contents"), QJsonArray{}},
+                {QStringLiteral("next_action"), QStringLiteral("continue OULAD replay")},
+                {QStringLiteral("user_text"), QStringLiteral("OULAD 测评解释")},
+                {QStringLiteral("source_mode"), QStringLiteral("partially_grounded")}};
+            provider.canned.structuredJson =
+                QJsonDocument(candidate).toJson(QJsonDocument::Compact).toStdString();
+            const auto pipeline = makePipeline(provider);
+            const auto reviewed = pipeline->reviewProgress(
+                userUid, melUid, reportParts.join(QStringLiteral("; ")).toStdString());
+            if (!reviewed)
+                QFAIL(qPrintable(QString::fromStdString(reviewed.error().message + ": "
+                                                        + reviewed.error().detail)));
+            const auto adopted = pipeline->adoptProgressReview(
+                *Domain::Uid::parse(reviewed.value().decisionUid));
+            if (!adopted)
+                QFAIL(qPrintable(QString::fromStdString(adopted.error().message + ": "
+                                                        + adopted.error().detail)));
+            QCOMPARE(adopted.value(), static_cast<int>(assessments.size()));
+            Infrastructure::SqlAiRepository ai(DatabaseManager::instance().database(), m_clock);
+            const auto decision = ai.findDecision(
+                *Domain::Uid::parse(reviewed.value().decisionUid));
+            QVERIFY(decision && decision->selectedJson);
+            const auto selected = QJsonDocument::fromJson(
+                QByteArray::fromStdString(*decision->selectedJson)).object();
+            const double expected = totalWeight > 0.0 ? weighted / totalWeight : 0.0;
+            QVERIFY(qAbs(selected.value(QStringLiteral("mel_progress")).toDouble() - expected)
+                    < 1e-9);
+            QVERIFY(!selected.value(QStringLiteral("execution_complete")).toBool());
+            const auto after = mels.tasksOf(melUid);
+            for (int i = 0; i < assessments.size(); ++i) {
+                const auto scoreIt = studentScores.constFind(assessments[i].id);
+                const double expectedTask = scoreIt != studentScores.constEnd()
+                                                && scoreIt.value() >= 40.0
+                                            ? 1.0
+                                            : 0.0;
+                QCOMPARE(after[i].progress, expectedTask);
+                const auto rule = QJsonDocument::fromJson(
+                    QByteArray::fromStdString(after[i].completionRuleJson)).object();
+                const QString state =
+                    rule.value(QStringLiteral("state"))
+                        .toObject()
+                        .value(QStringLiteral("assessment"))
+                        .toString();
+                if (scoreIt == studentScores.constEnd())
+                    QVERIFY(state.isEmpty());
+                else
+                    QCOMPARE(state, scoreIt.value() >= 40.0 ? QStringLiteral("met")
+                                                            : QStringLiteral("not_met"));
+            }
+            QCOMPARE(mels.actualMinutesOf(melUid), 0);
+            ++checkedStudents;
+        }
+        QCOMPARE(checkedStudents, 100);
+    }
+
+    void openDatasetOuladAssessmentLifecycle()
+    {
+        const QString base = QStringLiteral(PERSONOS_OULAD_FIXTURE_DIR);
+        const auto assessmentRows = readOuladCsv(base + QStringLiteral("/assessments.csv"));
+        const auto scoreRows = readOuladCsv(base + QStringLiteral("/studentAssessment.csv"));
+        const auto infoRows = readOuladCsv(base + QStringLiteral("/studentInfo.csv"));
+        if (assessmentRows.size() < 2 || scoreRows.size() < 2 || infoRows.size() < 2)
+            QFAIL(qPrintable(QStringLiteral("OULAD fixture missing under %1").arg(base)));
+        const auto indexOf = [](const QStringList &header, const QString &name) {
+            const int index = header.indexOf(name);
+            Q_ASSERT(index >= 0);
+            return index;
+        };
+        const int aId = indexOf(assessmentRows.front(), QStringLiteral("id_assessment"));
+        const int aType = indexOf(assessmentRows.front(), QStringLiteral("assessment_type"));
+        const int iStudent = indexOf(infoRows.front(), QStringLiteral("id_student"));
+        const int sAssessment = indexOf(scoreRows.front(), QStringLiteral("id_assessment"));
+        const int sStudent = indexOf(scoreRows.front(), QStringLiteral("id_student"));
+        const int sScore = indexOf(scoreRows.front(), QStringLiteral("score"));
+        const QString student = infoRows[1][iStudent];
+        QHash<QString, double> studentScores;
+        for (int i = 1; i < scoreRows.size(); ++i)
+            if (scoreRows[i][sStudent] == student && !scoreRows[i][sScore].isEmpty())
+                studentScores.insert(scoreRows[i][sAssessment],
+                                     scoreRows[i][sScore].toDouble());
+
+        Infrastructure::SqlAssessmentRepository repo(
+            DatabaseManager::instance().database(), m_clock);
+        Infrastructure::SqlUnitOfWork unitOfWork(DatabaseManager::instance().database());
+        Application::AssessmentUseCases useCases(repo, m_uids, m_clock, &unitOfWork);
+        Application::AssessmentUseCases::CreateInput create;
+        create.userId = *Domain::Uid::parse("00000000-0000-0000-0000-0000000000aa");
+        create.goalId = goalUid();
+        create.assessmentType = "recall";
+        create.generatedBy = "user";
+        create.readyImmediately = true;
+        create.scopeJson = "{\"dataset\":\"OULAD\",\"module\":\"AAA\",\"presentation\":\"2013J\"}";
+        QStringList assessmentIds;
+        for (int i = 1; i < assessmentRows.size(); ++i) {
+            const QString id = assessmentRows[i][aId];
+            assessmentIds.append(id);
+            Domain::AssessmentItem item;
+            item.itemType = "oulad_assessment";
+            item.prompt = QStringLiteral("OULAD assessment %1 (%2): explain your result")
+                              .arg(id, assessmentRows[i][aType])
+                              .toStdString();
+            item.referenceAnswer =
+                QStringLiteral("OULAD assessment %1").arg(id).toStdString();
+            item.sourceRefsJson =
+                QStringLiteral("{\"dataset\":\"OULAD\",\"assessment_id\":\"%1\"}")
+                    .arg(id)
+                    .toStdString();
+            create.items.push_back(std::move(item));
+        }
+        const auto created = useCases.createAssessment(create);
+        if (!created)
+            QFAIL(qPrintable(QString::fromStdString(created.error().message + ": "
+                                                    + created.error().detail)));
+        const auto assessmentUid = created.value().assessment.uid;
+        const auto items = repo.itemsOf(assessmentUid);
+        QCOMPARE(items.size(), assessmentIds.size());
+        QJsonObject answers;
+        for (const auto &item : items)
+            answers.insert(QString::fromStdString(item.uid.value()),
+                           QStringLiteral("attempted"));
+        Application::AssessmentUseCases::SubmitInput submit;
+        submit.answerJson =
+            QJsonDocument(QJsonObject{{QStringLiteral("answers"), answers}})
+                .toJson(QJsonDocument::Compact)
+                .toStdString();
+        submit.idempotencyKey = "oulad-assessment:" + assessmentUid.value();
+        const auto attempt = useCases.submitAttempt(assessmentUid, submit);
+        if (!attempt)
+            QFAIL(qPrintable(QString::fromStdString(attempt.error().message)));
+        const auto current = repo.findByUid(assessmentUid);
+        Application::AssessmentUseCases::ScoreInput score;
+        score.attemptId = attempt.value().uid;
+        score.scorer = "user";
+        for (const auto &item : items) {
+            const QString id = assessmentIds[item.sequenceNo];
+            const auto value = studentScores.constFind(id);
+            if (value == studentScores.constEnd()) {
+                score.itemScores.push_back(
+                    {item.uid, Domain::Mastery::NotApplicable, std::nullopt,
+                     "OULAD no submission"});
+            } else {
+                const double raw = value.value();
+                score.itemScores.push_back(
+                    {item.uid,
+                     raw >= 40.0 ? Domain::Mastery::Fluent
+                                 : Domain::Mastery::NotRecalled,
+                     raw, "OULAD score"});
+            }
+        }
+        const auto results = useCases.scoreAttempt(assessmentUid, current->revision, score);
+        if (!results)
+            QFAIL(qPrintable(QString::fromStdString(results.error().message + ": "
+                                                    + results.error().detail)));
+        QCOMPARE(results.value().size(), assessmentIds.size());
+        for (const auto &result : results.value()) {
+            const auto confirmed = useCases.confirmResult(result.uid);
+            QVERIFY(confirmed);
+        }
+        const auto finalAssessment = repo.findByUid(assessmentUid);
+        QVERIFY(finalAssessment
+                && finalAssessment->status == Domain::AssessmentStatus::Scored);
+        const auto readback = repo.resultsOfAttempt(attempt.value().uid);
+        QCOMPARE(readback.size(), assessmentIds.size());
+        int confirmedCount = 0;
+        int notApplicable = 0;
+        for (const auto &result : readback) {
+            QVERIFY(result.itemId);
+            confirmedCount += result.confirmedByUser ? 1 : 0;
+            if (result.mastery == Domain::Mastery::NotApplicable)
+                ++notApplicable;
+        }
+        QCOMPARE(confirmedCount, assessmentIds.size());
+        QCOMPARE(notApplicable, 1);   // 1757 Exam 未提交
     }
 
 private:

@@ -180,6 +180,16 @@ private slots:
         QVERIFY(closed.value().completedAt.has_value());
         // 已关闭不可再提交
         QVERIFY(!useCases.submitReview(melUid, 3, input));
+
+        // 历史半成功恢复：复盘可显式重开，重新提交并再次关闭。
+        const auto reopened = useCases.reopenClosedReview(melUid, 3);
+        if (!reopened)
+            QFAIL(qPrintable(QString::fromStdString(reopened.error().message + ": "
+                                                    + reopened.error().detail)));
+        QVERIFY(reopened.value().status == Domain::ReviewStatus::Collecting);
+        QVERIFY(!reopened.value().completedAt.has_value());
+        QVERIFY(useCases.submitReview(melUid, 4, input));
+        QVERIFY(useCases.closeReview(melUid, 5));
     }
 
 private:

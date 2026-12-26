@@ -124,6 +124,10 @@ private slots:
                                                     + response.error().detail)));
         QCOMPARE(response.value().completionRatio, 4.0 / 16.0);   // answers+no_change 计入
         QVERIFY(response.value().submittedAt.has_value());
+        const auto parsed = repo.parseSections(response.value().responsesJson);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->answerValues.at("energy"), 4);
+        QCOMPARE(parsed->answerValues.at("focus"), 3);
 
         // 可修改：同一行更新，比例重算（3 answers + 2 no_change = 5/16）
         Application::QuestionnaireUseCases::SubmitInput resubmit;
@@ -147,6 +151,20 @@ private slots:
         QVERIFY(skippedOnly);
         QCOMPARE(skippedOnly.value().completionRatio, 0.0);
 
+        // 量表越界/非整数 → Validation（不得静默钳成 3）
+        Application::QuestionnaireUseCases::SubmitInput outOfRange;
+        outOfRange.responsesJson = QStringLiteral(
+            "{\"answers\":{\"energy\":6},\"no_change\":[],\"skipped\":[]}")
+                                       .toStdString();
+        QVERIFY(!useCases.submitResponse(review.value().uid,
+                                         questionnaire.value().uid, outOfRange));
+        Application::QuestionnaireUseCases::SubmitInput fractional;
+        fractional.responsesJson = QStringLiteral(
+            "{\"answers\":{\"energy\":4.5},\"no_change\":[],\"skipped\":[]}")
+                                       .toStdString();
+        QVERIFY(!useCases.submitResponse(review.value().uid,
+                                         questionnaire.value().uid, fractional));
+
         // 未知题目 → Validation
         Application::QuestionnaireUseCases::SubmitInput unknown;
         unknown.responsesJson = QStringLiteral(
@@ -167,8 +185,12 @@ private slots:
         QVERIFY(!useCases.submitResponse(review.value().uid, questionnaire.value().uid,
                                          malformed));
 
-        // 复盘关闭后拒绝提交
-        QVERIFY(reviewUseCases.closeReview(melUid, 1));
+        // 复盘必须确认内容后才能关闭；关闭后拒绝问卷提交
+        Application::ReviewUseCases::SubmitInput reviewSubmit;
+        reviewSubmit.summary = "问卷测试复盘";
+        reviewSubmit.nextAction = "结束本轮";
+        QVERIFY(reviewUseCases.submitReview(melUid, 1, reviewSubmit));
+        QVERIFY(reviewUseCases.closeReview(melUid, 2));
         Application::QuestionnaireUseCases::SubmitInput late;
         late.responsesJson = QStringLiteral(
             "{\"answers\":{\"energy\":4},\"no_change\":[],\"skipped\":[]}")
