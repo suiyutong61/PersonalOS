@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title">
+  <title id="title">PersonOS provisional icon</title>
+  <rect x="32" y="32" width="960" height="960" rx="220" fill="#2F5FE0"/>
+  <rect x="270" y="220" width="150" height="580" rx="75" fill="#FFFFFF"/>
+  <ellipse cx="535" cy="390" rx="185" ry="170" fill="#FFFFFF"/>
+  <ellipse cx="545" cy="390" rx="105" ry="70" fill="#2F5FE0"/>
+  <rect x="540" y="650" width="250" height="36" rx="18" fill="#FFFFFF" fill-opacity="0.86"/>
+  <rect x="540" y="730" width="180" height="36" rx="18" fill="#FFFFFF" fill-opacity="0.59"/>
+  <circle cx="835" cy="765" r="65" fill="#1F9D55"/>
+  <path d="M805 765 L830 790 L865 745" fill="none" stroke="#FFFFFF" stroke-width="18"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

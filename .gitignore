@@ -1,56 +1,21 @@
-# 构建产物
-build*/
-CMakeFiles/
-*.o
-*.obj
-*.exe
-*.dll
-*.a
-*.so
-*.dylib
+# build & deployed runtime artifacts
+build/
+dist/
 
-# Qt Creator 用户级配置
-.qtcreator/
-CMakeLists.txt.user*
-
-# 编译数据库与 IDE 索引
-compile_commands.json
-.cache/
-.clangd/
-
-# Qt 运行时生成
-*.qmlc
-*.jsc
-.qmlcache/
-
-# 开发者工具输出（--db-check 报告）
-dbcheck.log
-
-# AI 配置（含 API key，绝不入库）
-ai_config.json
-
-# 运行数据与备份（绝不进入源码仓库）
+# local data / logs / screenshots from ad-hoc runs at the repo root
 *.db
 *.db-shm
 *.db-wal
-*.sqlite
-*.sqlite3
-*.backup
-*.bak
-backups/
-
-# 本地模型、索引与用户导入资料
-models/
-*.onnx
-*.model
-*.spm
-user-data/
-imports/
-exports/
-
-# 日志、崩溃转储与临时文件
 *.log
-*.dmp
+*.stderr.log
+*.stdout.log
 *.tmp
-*.temp
-*.sync-*
+
+# editors / tools
+.vscode/
+.idea/
+*.user
+CMakeUserPresets.json
+
+# local user model config / encrypted keys (never commit)
+settings.json
